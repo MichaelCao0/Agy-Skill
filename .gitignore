@@ -1,0 +1,6 @@
+var/
+.venv/
+__pycache__/
+*.pyc
+config.json
+docs/*.png

@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>集群算力看板 · Cluster Telemetry</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-block">
+        <div class="brand-eyebrow">
+          <span class="live-dot" id="liveDot" aria-hidden="true"></span>
+          <span id="nsBadge">—</span>
+          <span class="sep">/</span>
+          <span id="queueBadge">Kubernetes 集群</span>
+        </div>
+        <h1>账号算力与任务监控</h1>
+      </div>
+      <div class="topbar-actions">
+        <div class="sync-meta">
+          <span id="updatedText" role="status">正在连接集群…</span>
+          <span id="durationText" class="mono-sub"></span>
+        </div>
+        <button id="themeBtn" class="btn btn-ghost" title="切换明暗主题" aria-label="切换明暗主题">◐</button>
+        <button id="refreshBtn" class="btn btn-primary">
+          <span class="btn-icon" aria-hidden="true">↻</span>
+          <span>立即刷新</span>
+        </button>
+      </div>
+    </header>
+
+    <div id="alertBanner" class="alert-banner" role="alert" hidden></div>
+
+    <!-- Hero Telemetry Strip -->
+    <section class="hero-grid" aria-label="算力总览">
+      <div class="panel telemetry-hero">
+        <div class="panel-head">
+          <div>
+            <span class="kicker">ADMIN TELEMETRY · EFFECTIVE GPU UTILIZATION</span>
+            <h2>管理员口径 · 算力健康度与利用率</h2>
+          </div>
+          <div class="seg-control" role="tablist" aria-label="趋势时间范围">
+            <button class="seg-btn active" data-window="900">15m</button>
+            <button class="seg-btn" data-window="3600">1h</button>
+            <button class="seg-btn" data-window="21600">6h</button>
+            <button class="seg-btn" data-window="86400">24h</button>
+          </div>
+        </div>
+
+        <div class="hero-readings hero-readings-3">
+          <div class="reading-block">
+            <div class="reading-label-row">
+              <span class="reading-label" id="windowLabel">15 分钟平均算力</span>
+              <span id="healthBadge" class="pill done">等待采样</span>
+            </div>
+            <div class="reading-value-row">
+              <strong id="heroUtil" class="mono-hero">—</strong>
+              <span class="reading-unit">%</span>
+            </div>
+            <div class="meter-track"><div id="heroUtilBar" class="meter-fill util"></div></div>
+            <span id="heroCoverage" class="reading-sub">等待真实遥测</span>
+          </div>
+
+          <div class="reading-block">
+            <span class="reading-label">功耗负载 (真实算力印证)</span>
+            <div class="reading-value-row">
+              <strong id="heroPowerPct" class="mono-hero pwr">—</strong>
+              <span class="reading-unit">%</span>
+            </div>
+            <div class="meter-track"><div id="heroPowerBar" class="meter-fill pwr"></div></div>
+            <span id="heroPowerSub" class="reading-sub">平均 — W / — W</span>
+          </div>
+
+          <div class="reading-block">
+            <span class="reading-label">显存占用</span>
+            <div class="reading-value-row">
+              <strong id="heroMemPct" class="mono-hero mem">—</strong>
+              <span class="reading-unit">%</span>
+            </div>
+            <div class="meter-track"><div id="heroMemBar" class="meter-fill mem"></div></div>
+            <span id="heroMemSub" class="reading-sub">0 / 0 GiB</span>
+          </div>
+        </div>
+
+        <div class="chart-wrap">
+          <div class="chart-legend">
+            <span><i class="swatch util"></i>算力利用率</span>
+            <span><i class="swatch mem"></i>显存占比</span>
+            <span id="chartTooltip" class="chart-tooltip mono-sub"></span>
+          </div>
+          <div id="trendChart" class="trend-chart" aria-label="GPU 利用率趋势图"></div>
+        </div>
+      </div>
+
+      <div class="kpi-stack">
+        <div class="panel kpi-card accent-gpu">
+          <span class="kicker">ALLOCATED GPUS</span>
+          <div class="kpi-main">
+            <strong id="kpiGpus" class="mono-kpi">—</strong>
+            <span class="kpi-unit">张运行中</span>
+          </div>
+          <p id="kpiGpusSub" class="kpi-sub">等待采样</p>
+        </div>
+
+        <div class="panel kpi-card">
+          <span class="kicker">NODE FOOTPRINT</span>
+          <div class="kpi-main">
+            <strong id="kpiNodes" class="mono-kpi">—</strong>
+            <span class="kpi-unit">个活跃节点</span>
+          </div>
+          <p id="kpiNodesSub" class="kpi-sub">—</p>
+        </div>
+
+        <div class="panel kpi-card">
+          <span class="kicker">JOBS &amp; PODS</span>
+          <div class="kpi-main">
+            <strong id="kpiJobs" class="mono-kpi">—</strong>
+            <span class="kpi-unit">运行 Job</span>
+          </div>
+          <p id="kpiJobsSub" class="kpi-sub">—</p>
+        </div>
+
+        <div class="panel kpi-card">
+          <span class="kicker">KUEUE QUEUE</span>
+          <div class="kpi-main">
+            <strong id="kpiQueue" class="mono-kpi-sm">—</strong>
+          </div>
+          <p id="kpiQueueSub" class="kpi-sub">等待队列状态</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Project Aggregation & GPU-Hours Section -->
+    <section class="section-block" aria-label="按项目聚合与卡时统计">
+      <div class="section-head">
+        <div>
+          <span class="kicker">PROJECT FOOTPRINT · GPU-HOURS</span>
+          <h2>按项目聚合与卡时分布</h2>
+        </div>
+        <div id="gpuHoursMeta" class="mono-sub">今日 — 卡时 · 近 7 天 — 卡时</div>
+      </div>
+      <div id="projectStrip" class="project-strip"></div>
+    </section>
+
+    <!-- Node & GPU Matrix Section -->
+    <section class="section-block" aria-label="节点分布与逐卡矩阵">
+      <div class="section-head">
+        <div>
+          <span class="kicker">NODE DISTRIBUTION</span>
+          <h2>节点分布与逐卡热度</h2>
+        </div>
+        <div class="legend-inline">
+          <span><i class="heat-chip l0"></i>空闲 &lt;15%</span>
+          <span><i class="heat-chip l1"></i>中载 15–65%</span>
+          <span><i class="heat-chip l2"></i>高载 65–90%</span>
+          <span><i class="heat-chip l3"></i>满载 &gt;90%</span>
+        </div>
+      </div>
+      <div id="nodeGrid" class="node-grid"></div>
+      <p class="footnote">仅统计当前账号已调度的 Running / Pending Pod；受限于命名空间权限，节点总容量及其他用户占用不可见。</p>
+    </section>
+
+    <!-- Jobs & Workspaces Section -->
+    <section class="section-block" aria-label="任务与工作区">
+      <div class="section-head tasks-head">
+        <div>
+          <span class="kicker">WORKLOADS</span>
+          <h2>任务、Job 与开发工作区</h2>
+        </div>
+        <div class="toolbar">
+          <div class="tab-bar" id="tabBar" role="tablist">
+            <button class="tab-btn active" data-mode="active">活跃 <span class="count" id="cnt-active">0</span></button>
+            <button class="tab-btn" data-mode="gpu">GPU 任务 <span class="count" id="cnt-gpu">0</span></button>
+            <button class="tab-btn" data-mode="workspaces">工作区 <span class="count" id="cnt-workspaces">0</span></button>
+            <button class="tab-btn" data-mode="failed">失败 <span class="count" id="cnt-failed">0</span></button>
+            <button class="tab-btn" data-mode="all">全部历史 <span class="count" id="cnt-all">0</span></button>
+          </div>
+          <div class="search-box">
+            <input id="searchInput" type="search" placeholder="搜索 Job、Pod 或节点…">
+          </div>
+        </div>
+      </div>
+
+      <div id="taskList" class="task-list"></div>
+    </section>
+
+    <footer class="app-footer">
+      <span>集群监控 · 支持 24h 持久化趋势与 7 天项目卡时 · 12 并发遥测</span>
+      <span id="footerMeta" class="mono-sub"></span>
+    </footer>
+  </div>
+
+  <!-- Pod Log Drawer -->
+  <div id="logModal" class="drawer-backdrop" hidden>
+    <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="logTitle">
+      <div class="drawer-head">
+        <div>
+          <span class="kicker">POD LOGS (TAIL 150)</span>
+          <h3 id="logTitle" class="mono-title">—</h3>
+        </div>
+        <div class="drawer-actions">
+          <button id="copyLogCmd" class="btn btn-ghost">复制 kubectl 命令</button>
+          <button id="reloadLogBtn" class="btn btn-ghost">刷新日志</button>
+          <button id="closeLogBtn" class="btn btn-ghost" aria-label="关闭">✕</button>
+        </div>
+      </div>
+      <pre id="logContent" class="log-pre">正在加载日志…</pre>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
