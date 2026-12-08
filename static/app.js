@@ -80,7 +80,7 @@ const heatLevel = (util) => {
 const statusPillClass = (status, isWs) => {
   if (isWs && status === '运行中') return 'ws';
   if (status === '运行' || status === '运行中') return 'running';
-  if (status === '等待' || status === '排队中' || status === '暂停') return 'pending';
+  if (status === '等待' || status === '排队中' || status === '暂停' || status === '等卡位') return 'pending';
   if (status === '失败') return 'failed';
   return 'done';
 };
@@ -300,7 +300,17 @@ function render() {
   const gpuNodes = new Set(activePods.filter((p) => p.gpu > 0 && p.node).map((p) => p.node));
   const allNodes = new Set(activePods.filter((p) => p.node).map((p) => p.node));
   const workspaces = runningPods.filter((p) => p.is_workspace);
-  const runningJobs = jobs.filter((j) => j.status === '运行');
+  const pendingJobNames = new Set(pendingPods.map((p) => p.job).filter(Boolean));
+  const runningPodJobNames = new Set(runningPods.map((p) => p.job).filter(Boolean));
+  const trulyRunningJobs = jobs.filter(
+    (j) => j.status === '运行' && (runningPodJobNames.has(j.name) || !pendingJobNames.has(j.name))
+  );
+  const queuedJobs = jobs.filter(
+    (j) =>
+      j.status === '暂停' ||
+      j.status === '等待' ||
+      (j.status === '运行' && pendingJobNames.has(j.name) && !runningPodJobNames.has(j.name))
+  );
   const failedJobs = jobs.filter((j) => j.status === '失败');
 
   $('kpiGpus').textContent = runningGpus;
@@ -311,8 +321,8 @@ function render() {
   $('kpiNodes').textContent = allNodes.size;
   $('kpiNodesSub').textContent = `${gpuNodes.size} 个 GPU 节点 · ${workspaces.length} 个开发工作区`;
 
-  $('kpiJobs').textContent = runningJobs.length;
-  $('kpiJobsSub').textContent = `${pendingPods.length} 个 Pod 等待 · ${failedJobs.length} 个历史失败`;
+  $('kpiJobs').textContent = trulyRunningJobs.length;
+  $('kpiJobsSub').textContent = `${queuedJobs.length} 个排队中 · ${failedJobs.length} 个历史失败`;
 
   if (mainQ) {
     $('kpiQueue').textContent = mainQ.name;
@@ -540,6 +550,102 @@ function renderNodes(activePods) {
   $('nodeGrid').innerHTML = gpuHtml + wsHtml;
 }
 
+/* Render Queue Pipeline (FIFO order) */
+function fmtWaitTime(createdIso) {
+  if (!createdIso) return '—';
+  const sec = Math.max(0, Math.floor((Date.now() - new Date(createdIso).getTime()) / 1000));
+  if (!Number.isFinite(sec)) return '—';
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
+  return `${Math.floor(sec / 86400)}d ${Math.floor((sec % 86400) / 3600)}h`;
+}
+
+function summarizePendingReason(pods) {
+  const p = pods.find((x) => x.message || x.reason);
+  if (!p) return '等待调度中';
+  const msg = p.message || '';
+  if (msg.includes('Insufficient nvidia.com/gpu')) return '节点 GPU 空位不足';
+  if (p.reason === 'Unschedulable') return '暂不可调度';
+  return p.reason || '等待调度';
+}
+
+function renderQueuePipeline(allItems) {
+  const sec = $('queueSection');
+  const container = $('queuePipeline');
+  const metaEl = $('queueSummaryMeta');
+  if (!sec || !container) return;
+
+  const admitted = allItems
+    .filter((x) => x.queueStage === 'admitted')
+    .sort((a, b) => a.createdMs - b.createdMs);
+  const suspended = allItems
+    .filter((x) => x.queueStage === 'suspended')
+    .sort((a, b) => a.createdMs - b.createdMs);
+
+  if (!admitted.length && !suspended.length) {
+    sec.hidden = true;
+    container.innerHTML = '';
+    return;
+  }
+
+  sec.hidden = false;
+  const admittedGpus = admitted.reduce((s, x) => s + (x.gpuTotal || 0), 0);
+  const suspendedGpus = suspended.reduce((s, x) => s + (x.gpuTotal || 0), 0);
+  const totalCount = admitted.length + suspended.length;
+  const totalGpus = admittedGpus + suspendedGpus;
+  metaEl.textContent = `共 ${totalCount} 个排队任务 · ${totalGpus} GPU（等卡位 ${admitted.length} / 待准入 ${suspended.length}）`;
+
+  const renderCard = (item, idx, stage) => {
+    const label = item.sbatch_name || item.name;
+    const gpus = item.gpuTotal || item.requested_gpus || 0;
+    const reason =
+      stage === 'admitted' ? summarizePendingReason(item.pods) : 'Kueue 队列待准入';
+    const projTag = item.project ? `<span class="proj-tag">${esc(item.project)}</span>` : '';
+    const sbatchTag =
+      item.sbatch_name && item.sbatch_name !== label
+        ? `<span class="sbatch-tag">${esc(item.sbatch_name)}</span>`
+        : '';
+    return `
+      <div class="queue-card ${stage}" data-focus-job="${esc(item.name)}" title="点击定位任务 ${esc(item.name)}">
+        <div class="queue-card-top">
+          <span class="queue-rank">#${idx + 1}</span>
+          <span class="queue-gpu-pill">${gpus ? `${gpus} GPU` : 'CPU'}</span>
+        </div>
+        <div class="queue-card-name">${esc(label)}</div>
+        ${projTag || sbatchTag ? `<div class="queue-card-tags">${projTag}${sbatchTag}</div>` : ''}
+        <div class="queue-card-reason" title="${esc(reason)}">${esc(reason)}</div>
+        <div class="queue-card-meta">
+          <span>已等 ${fmtWaitTime(item.created)}</span>
+          <span>${esc(item.name.replace(/^slurm-profile-slurm-/, ''))}</span>
+        </div>
+      </div>`;
+  };
+
+  const lanes = [];
+  if (admitted.length) {
+    lanes.push(`
+      <div class="queue-lane">
+        <div class="queue-lane-head">
+          <span class="queue-lane-title"><i class="queue-lane-dot pending-pod"></i>阶段 1 · 已准入等卡位（${admitted.length} 个 · ${admittedGpus} GPU）</span>
+          <span class="mono-sub">按提交先后顺序（FIFO）→</span>
+        </div>
+        <div class="queue-track">${admitted.map((it, i) => renderCard(it, i, 'admitted')).join('')}</div>
+      </div>`);
+  }
+  if (suspended.length) {
+    lanes.push(`
+      <div class="queue-lane">
+        <div class="queue-lane-head">
+          <span class="queue-lane-title"><i class="queue-lane-dot suspended"></i>阶段 2 · 队列排队待准入（${suspended.length} 个 · ${suspendedGpus} GPU）</span>
+          <span class="mono-sub">按提交先后顺序（FIFO）→</span>
+        </div>
+        <div class="queue-track">${suspended.map((it, i) => renderCard(it, i, 'suspended')).join('')}</div>
+      </div>`);
+  }
+  container.innerHTML = lanes.join('');
+}
+
 /* Render Jobs & Workspaces */
 function renderTasks(pods, jobs) {
   const openKeys = new Set([...document.querySelectorAll('.task-item[open]')].map((el) => el.dataset.key));
@@ -566,21 +672,64 @@ function renderTasks(pods, jobs) {
   }
 
   const allItems = [...groups.values()].map((g) => {
+    const hasRunningPod = g.pods.some((p) => p.phase === 'Running');
+    const hasPendingPod = g.pods.some((p) => p.phase === 'Pending');
     const isActive =
       !['完成', '已完成', '失败'].includes(g.status) ||
-      g.pods.some((p) => p.phase === 'Running' || p.phase === 'Pending');
-    const gpuTotal = g.pods.reduce((s, p) => s + (p.gpu || 0), 0);
+      hasRunningPod ||
+      hasPendingPod;
+    const podGpuTotal = g.pods.reduce((s, p) => s + (p.gpu || 0), 0);
+    const gpuTotal = podGpuTotal > 0 ? podGpuTotal : Number(g.requested_gpus || 0);
     const activeGpu = g.pods
       .filter((p) => p.phase === 'Running' || p.phase === 'Pending')
       .reduce((s, p) => s + (p.gpu || 0), 0);
     const isWs = g.is_workspace || g.pods.some((p) => p.is_workspace);
     const createdMs = g.created ? new Date(g.created).getTime() : 0;
     const maxIdleSec = Math.max(0, ...g.pods.map((p) => p.max_idle_sec || 0));
-    return { ...g, isActive, gpuTotal, activeGpu, isWs, createdMs, maxIdleSec };
+
+    let queueStage = null;
+    if (!isWs && isActive) {
+      if (g.status === '暂停' || g.status === '等待') queueStage = 'suspended';
+      else if (hasPendingPod && !hasRunningPod) queueStage = 'admitted';
+    }
+    const displayStatus =
+      queueStage === 'admitted' && g.status === '运行' ? '等卡位' : g.status;
+
+    return {
+      ...g,
+      status: displayStatus,
+      isActive,
+      gpuTotal,
+      activeGpu,
+      isWs,
+      createdMs,
+      maxIdleSec,
+      queueStage,
+      queueRank: null,
+    };
   });
 
-  // Sort: active first, then continuous idle warnings (>=10m), then GPU tasks, then newest created first
+  // Assign FIFO rank within each queue stage
+  for (const stage of ['admitted', 'suspended']) {
+    allItems
+      .filter((x) => x.queueStage === stage)
+      .sort((a, b) => a.createdMs - b.createdMs)
+      .forEach((x, idx) => {
+        x.queueRank = idx + 1;
+      });
+  }
+
+  renderQueuePipeline(allItems);
+
+  // Sort: in queued mode sort FIFO; otherwise active first, idle warnings, GPU tasks, newest first
   allItems.sort((a, b) => {
+    if (currentMode === 'queued') {
+      const stageOrder = { admitted: 0, suspended: 1 };
+      const sa = stageOrder[a.queueStage] ?? 2;
+      const sb = stageOrder[b.queueStage] ?? 2;
+      if (sa !== sb) return sa - sb;
+      return a.createdMs - b.createdMs;
+    }
     if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
     const aw = a.isActive && a.maxIdleSec >= IDLE_WARN_SEC ? 1 : 0;
     const bw = b.isActive && b.maxIdleSec >= IDLE_WARN_SEC ? 1 : 0;
@@ -592,6 +741,7 @@ function renderTasks(pods, jobs) {
 
   // Update tab counts
   $('cnt-active').textContent = allItems.filter((x) => x.isActive).length;
+  $('cnt-queued').textContent = allItems.filter((x) => x.queueStage !== null).length;
   $('cnt-gpu').textContent = allItems.filter((x) => x.gpuTotal > 0).length;
   $('cnt-workspaces').textContent = allItems.filter((x) => x.isWs && x.isActive).length;
   $('cnt-failed').textContent = allItems.filter((x) => x.status === '失败').length;
@@ -601,6 +751,7 @@ function renderTasks(pods, jobs) {
   const filtered = allItems.filter((item) => {
     if (selectedProject && projKey(item.project) !== selectedProject) return false;
     if (currentMode === 'active' && !item.isActive) return false;
+    if (currentMode === 'queued' && item.queueStage === null) return false;
     if (currentMode === 'gpu' && item.gpuTotal <= 0) return false;
     if (currentMode === 'workspaces' && !(item.isWs && item.isActive)) return false;
     if (currentMode === 'failed' && item.status !== '失败') return false;
@@ -710,11 +861,15 @@ function renderTasks(pods, jobs) {
         ? `<div class="task-progress" title="${esc(liveProgress)}"><span class="live-dot"></span>${esc(liveProgress)}</div>`
         : '';
 
+      const queueOrderTag = item.queueRank
+        ? `<span class="queue-order-tag ${item.queueStage === 'suspended' ? 'suspended' : ''}" title="按提交时间排队序号">#${item.queueRank} ${item.queueStage === 'admitted' ? '等卡位' : '待准入'}</span>`
+        : '';
+
       return `
         <details class="task-item" data-key="${esc(item.name)}" ${shouldOpen ? 'open' : ''}>
           <summary>
             <div>
-              <div class="task-title">${projBadge}${sbatchBadge}${sessionBadge}${esc(item.name)}${item.isActive ? fmtIdleTag(item.maxIdleSec) : ''}</div>
+              <div class="task-title">${queueOrderTag}${projBadge}${sbatchBadge}${sessionBadge}${esc(item.name)}${item.isActive ? fmtIdleTag(item.maxIdleSec) : ''}</div>
               <div class="task-meta">
                 ${item.pods.length} Pod · ${fmtRelTime(item.created)}${item.queue ? ` · ${esc(item.queue)}` : ''}${item.mode ? ` · ${esc(item.mode)}` : ''}${scriptMeta}
               </div>
@@ -844,6 +999,22 @@ async function stopJob(btn) {
 }
 
 document.addEventListener('click', (e) => {
+  const focusJobEl = e.target.closest('[data-focus-job]');
+  if (focusJobEl) {
+    const jobName = focusJobEl.dataset.focusJob;
+    if (jobName) {
+      const queuedBtn = document.querySelector('.tab-btn[data-mode="queued"]');
+      if (queuedBtn && currentMode !== 'queued' && currentMode !== 'active') {
+        queuedBtn.click();
+      }
+      const target = document.querySelector(`.task-item[data-key="${CSS.escape(jobName)}"]`);
+      if (target) {
+        target.open = true;
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+    return;
+  }
   const projBtn = e.target.closest('[data-select-project]');
   if (projBtn) {
     const val = projBtn.dataset.selectProject || null;

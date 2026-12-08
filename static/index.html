@@ -162,6 +162,19 @@
       <p class="footnote">仅统计当前账号已调度的 Running / Pending Pod；受限于命名空间权限，节点总容量及其他用户占用不可见。</p>
     </section>
 
+    <!-- Queue Pipeline Section -->
+    <section id="queueSection" class="section-block" aria-label="排队队列与调度顺序" hidden>
+      <div class="section-head">
+        <div>
+          <span class="kicker">QUEUE PIPELINE · FIFO</span>
+          <h2>排队队列与先后顺序</h2>
+        </div>
+        <div id="queueSummaryMeta" class="mono-sub"></div>
+      </div>
+      <div id="queuePipeline" class="queue-pipeline"></div>
+      <p class="footnote">按提交时间（CreationTimestamp）先后排序；「已准入等卡位」指已通过 Kueue 准入、正在等待节点 GPU 空位，「待准入」指仍在 LocalQueue 排队。</p>
+    </section>
+
     <!-- Jobs & Workspaces Section -->
     <section class="section-block" aria-label="任务与工作区">
       <div class="section-head tasks-head">
@@ -172,6 +185,7 @@
         <div class="toolbar">
           <div class="tab-bar" id="tabBar" role="tablist">
             <button class="tab-btn active" data-mode="active">活跃 <span class="count" id="cnt-active">0</span></button>
+            <button class="tab-btn" data-mode="queued">排队中 <span class="count" id="cnt-queued">0</span></button>
             <button class="tab-btn" data-mode="gpu">GPU 任务 <span class="count" id="cnt-gpu">0</span></button>
             <button class="tab-btn" data-mode="workspaces">工作区 <span class="count" id="cnt-workspaces">0</span></button>
             <button class="tab-btn" data-mode="failed">失败 <span class="count" id="cnt-failed">0</span></button>

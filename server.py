@@ -521,6 +521,11 @@ def parse_job(j, cm_data=None, pod_env=None):
     if not project and extra.get('fallback_project'):
         project = extra['fallback_project']
 
+    pod_spec = ((spec.get('template') or {}).get('spec') or {})
+    per_pod_gpus = sum(gpu_count(c) for c in pod_spec.get('containers', []) or [])
+    parallelism = max(1, int(spec.get('parallelism') or 1))
+    requested_gpus = per_pod_gpus * parallelism
+
     return {
         'name': meta.get('name', ''),
         'status': status,
@@ -540,8 +545,10 @@ def parse_job(j, cm_data=None, pod_env=None):
         'succeeded': int(s.get('succeeded') or 0),
         'failed': int(s.get('failed') or 0),
         'completions': spec.get('completions', 1),
-        'parallelism': spec.get('parallelism', 1),
+        'parallelism': parallelism,
+        'requested_gpus': requested_gpus,
         'queue': labels.get('kueue.x-k8s.io/queue-name'),
+        'priority_class': pod_spec.get('priorityClassName') or labels.get('kueue.x-k8s.io/priority-class'),
         'mode': labels.get('kjobctl.x-k8s.io/mode'),
     }
 
