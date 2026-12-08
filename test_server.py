@@ -199,6 +199,7 @@ class TelemetryTests(unittest.TestCase):
             'script': (
                 '#!/bin/bash\n'
                 '#SBATCH --job-name=c02-side-n2-27b4b\n'
+                '#SBATCH --output=/data/cz/c02_dense_event_tag/side_exp_factorize/logs/node2_%j.out\n'
                 'set -euo pipefail\n'
                 '/data/cz/c03_visual_state_tracking/env/bin/c03-python /data/cz/c02_dense_event_tag/side_exp_factorize/run_node2_27b_4b.py\n'
             ),
@@ -207,7 +208,16 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(meta['sbatch_name'], 'c02-side-n2-27b4b')
         self.assertIsNone(meta['session_id'])
         self.assertIn('run_node2_27b_4b.py', meta['task_desc'])
-        self.assertEqual(meta['fallback_project'], 'c03_visual_state_tracking')
+        self.assertEqual(meta['fallback_project'], 'c02_dense_event_tag')
+
+        # Even without #SBATCH --output, shared env/bin interpreter should not override target .py project
+        cm_no_out = {
+            'script': (
+                '#!/bin/bash\n'
+                '/data/cz/c03_visual_state_tracking/env/bin/c03-python /data/cz/c02_dense_event_tag/rsi_s4_pool_2000/run_orthogonal_3x4_matrix_8gpu.py\n'
+            ),
+        }
+        self.assertEqual(server.parse_script_metadata(cm_no_out)['fallback_project'], 'c02_dense_event_tag')
 
     def test_summarize_pod_log_filters_noise(self):
         raw = (

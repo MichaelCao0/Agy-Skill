@@ -371,6 +371,14 @@ def parse_script_metadata(cm_data: dict | None, annotations: dict | None = None,
         if not s:
             continue
         if s.startswith('#'):
+            if s.startswith('#SBATCH') and not fallback_project:
+                for flag in ('--output=', '--error=', '--chdir='):
+                    if flag in s:
+                        val = s.split(flag, 1)[1].split()[0].strip().strip('"\'')
+                        proj, _ = _infer_project_from_path(val)
+                        if proj:
+                            fallback_project = proj
+                            break
             comment = s.lstrip('#').strip()
             upper = comment.upper()
             if upper.startswith('AGY_SESSION:'):
@@ -415,12 +423,21 @@ def parse_script_metadata(cm_data: dict | None, annotations: dict | None = None,
         if not cmd_hint and not s.startswith(skip_prefixes):
             cmd_hint = s[:140]
             if not fallback_project:
-                for tok in s.split():
-                    if tok.startswith(('/data/', '/home/')):
-                        proj, _ = _infer_project_from_path(tok)
-                        if proj:
-                            fallback_project = proj
-                            break
+                env_markers = ('/bin/', '/env/', '/.venv/', '/.pixi/', '/conda/', '/miniconda', '/mambaforge')
+                tokens = [tok.strip('"\'') for tok in s.split() if tok.strip('"\'').startswith(('/data/', '/home/'))]
+                # Prefer actual target scripts over shared Python/env interpreter binaries
+                ordered = sorted(
+                    tokens,
+                    key=lambda t: (
+                        any(m in t for m in env_markers),
+                        not t.endswith(('.py', '.sh', '.sbatch')),
+                    ),
+                )
+                for tok in ordered:
+                    proj, _ = _infer_project_from_path(tok)
+                    if proj:
+                        fallback_project = proj
+                        break
 
     if not task_desc:
         task_desc = banner_hint or cmd_hint
