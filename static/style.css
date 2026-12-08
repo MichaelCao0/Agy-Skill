@@ -1065,6 +1065,61 @@ h2 {
   opacity: 0.9;
 }
 
+.sbatch-tag,
+.session-tag {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+.sbatch-tag {
+  font-family: var(--font-mono);
+  color: var(--ink-2, #475569);
+  background: color-mix(in srgb, var(--ink-2, #64748b) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ink-2, #64748b) 28%, transparent);
+}
+
+.session-tag {
+  color: #7c3aed;
+  background: color-mix(in srgb, #7c3aed 12%, transparent);
+  border: 1px solid color-mix(in srgb, #7c3aed 30%, transparent);
+}
+
+.task-desc {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-2, #475569);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 760px;
+}
+
+.task-progress {
+  margin-top: 3px;
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  color: var(--accent, #2563eb);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 760px;
+}
+
+.task-progress .live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  vertical-align: middle;
+}
+
 @media (max-width: 1024px) {
   .hero-grid { grid-template-columns: 1fr; }
 }

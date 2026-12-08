@@ -155,6 +155,68 @@ class TelemetryTests(unittest.TestCase):
             self.assertEqual(summary['today']['by_project'][0]['project'], 'proj-a')
             self.assertEqual(summary['today']['by_project'][0]['gpu_hours'], 4.0)
 
+    def test_resolve_job_project_data_and_home_paths(self):
+        server._SCRIPT_PROJECT_CACHE.clear()
+        self.assertEqual(
+            server.resolve_job_project('/data/cz/c02_dense_event_tag/rsi_s4_pool_2000/submit.sh'),
+            ('c02_dense_event_tag', 'rsi_s4_pool_2000/submit.sh'),
+        )
+        self.assertEqual(
+            server.resolve_job_project('/home/jovyan/loop-video/experiments/job.sbatch'),
+            ('loop-video', 'experiments/job.sbatch'),
+        )
+
+    def test_parse_script_metadata_and_parse_job(self):
+        cm_data = {
+            'entrypoint.sh': 'export SBATCH_JOB_NAME=eval-va-s4-bench\n',
+            'script': (
+                '#!/usr/bin/env bash\n'
+                '#SBATCH --job-name=eval-va-s4-bench\n'
+                '# AGY_SESSION: aeb99745-d2ca-40af-b476-49ce46d14010 | Audio-Visual World Model\n'
+                '# AGY_TASK: Evaluate S4 checkpoint on diag12 & JavisBench64\n'
+                'cd /data/cz/va-forcing\n'
+                'python -u scripts/run_eval_va_s4_bench.py\n'
+            ),
+        }
+        job_obj = {
+            'metadata': {
+                'name': 'slurm-profile-slurm-njz4b',
+                'annotations': {'kjobctl.x-k8s.io/script': '/data/cz/va-forcing/scripts/job_va_s4_bench.sbatch'},
+                'labels': {'kjobctl.x-k8s.io/mode': 'Slurm'},
+            },
+            'spec': {},
+            'status': {'active': 1},
+        }
+        parsed = server.parse_job(job_obj, cm_data=cm_data)
+        self.assertEqual(parsed['project'], 'va-forcing')
+        self.assertEqual(parsed['sbatch_name'], 'eval-va-s4-bench')
+        self.assertEqual(parsed['session_id'], 'aeb99745-d2ca-40af-b476-49ce46d14010')
+        self.assertEqual(parsed['session_title'], 'Audio-Visual World Model')
+        self.assertEqual(parsed['task_desc'], 'Evaluate S4 checkpoint on diag12 & JavisBench64')
+
+    def test_parse_script_metadata_fallback_without_tags(self):
+        cm_data = {
+            'script': (
+                '#!/bin/bash\n'
+                '#SBATCH --job-name=c02-side-n2-27b4b\n'
+                'set -euo pipefail\n'
+                '/data/cz/c03_visual_state_tracking/env/bin/c03-python /data/cz/c02_dense_event_tag/side_exp_factorize/run_node2_27b_4b.py\n'
+            ),
+        }
+        meta = server.parse_script_metadata(cm_data)
+        self.assertEqual(meta['sbatch_name'], 'c02-side-n2-27b4b')
+        self.assertIsNone(meta['session_id'])
+        self.assertIn('run_node2_27b_4b.py', meta['task_desc'])
+        self.assertEqual(meta['fallback_project'], 'c03_visual_state_tracking')
+
+    def test_summarize_pod_log_filters_noise(self):
+        raw = (
+            'Defaulted container "job-container" out of: job-container\n'
+            '[transformers] `use_cache=True` is incompatible with gradient checkpointing.\n'
+            '\x1b[32m[step 60/138] ep=2 loss=0.0711 elapsed=384.6s\x1b[0m\n'
+        )
+        self.assertEqual(server.summarize_pod_log(raw), '[step 60/138] ep=2 loss=0.0711 elapsed=384.6s')
+
 
 if __name__ == '__main__':
     unittest.main()

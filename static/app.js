@@ -199,7 +199,7 @@ function render() {
   const runningGpus = runningPods.reduce((s, p) => s + (p.gpu || 0), 0);
   const pendingGpus = pendingPods.reduce((s, p) => s + (p.gpu || 0), 0);
 
-  const pollInterval = Number(data.poll_interval) || 15;
+  const pollInterval = Number(data.poll_interval) || 3;
   const staleThreshold = Math.max(60, pollInterval * 2 + 15);
   const stale = !data.updated || Date.now() / 1000 - data.updated > staleThreshold;
   const hasErr = (data.errors || []).length > 0;
@@ -605,7 +605,7 @@ function renderTasks(pods, jobs) {
     if (currentMode === 'workspaces' && !(item.isWs && item.isActive)) return false;
     if (currentMode === 'failed' && item.status !== '失败') return false;
     if (q) {
-      const hay = `${item.name} ${item.project || ''} ${item.script || ''} ${item.pods.map((p) => `${p.name} ${p.node || ''} ${p.project || ''}`).join(' ')}`.toLowerCase();
+      const hay = `${item.name} ${item.sbatch_name || ''} ${item.project || ''} ${item.script || ''} ${item.session_title || ''} ${item.session_id || ''} ${item.task_desc || ''} ${item.progress || ''} ${item.pods.map((p) => `${p.name} ${p.node || ''} ${p.project || ''} ${p.progress || ''}`).join(' ')}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -692,18 +692,34 @@ function renderTasks(pods, jobs) {
         : '';
 
       const projBadge = item.project
-        ? `<span class="proj-tag" title="来自 ~/projects/${esc(item.project)}">${esc(item.project)}</span>`
+        ? `<span class="proj-tag" title="项目: ${esc(item.project)}">${esc(item.project)}</span>`
+        : '';
+      const sbatchBadge = item.sbatch_name
+        ? `<span class="sbatch-tag" title="SBATCH Job Name">${esc(item.sbatch_name)}</span>`
+        : '';
+      const sessionLabel = item.session_title || (item.session_id ? item.session_id.slice(0, 8) : '');
+      const sessionBadge = sessionLabel
+        ? `<span class="session-tag" title="Session: ${esc(item.session_title || '-')}${item.session_id ? ` (${esc(item.session_id)})` : ''}">Session: ${esc(sessionLabel)}</span>`
         : '';
       const scriptMeta = item.script ? ` · <span class="task-script" title="${esc(item.script_raw || item.script)}">${esc(item.script)}</span>` : '';
+      const taskDescHtml = item.task_desc
+        ? `<div class="task-desc" title="${esc(item.task_desc)}">${esc(item.task_desc)}</div>`
+        : '';
+      const liveProgress = item.progress || (item.pods.find((p) => p.progress) || {}).progress || '';
+      const progressHtml = item.isActive && liveProgress
+        ? `<div class="task-progress" title="${esc(liveProgress)}"><span class="live-dot"></span>${esc(liveProgress)}</div>`
+        : '';
 
       return `
         <details class="task-item" data-key="${esc(item.name)}" ${shouldOpen ? 'open' : ''}>
           <summary>
             <div>
-              <div class="task-title">${projBadge}${esc(item.name)}${item.isActive ? fmtIdleTag(item.maxIdleSec) : ''}</div>
+              <div class="task-title">${projBadge}${sbatchBadge}${sessionBadge}${esc(item.name)}${item.isActive ? fmtIdleTag(item.maxIdleSec) : ''}</div>
               <div class="task-meta">
                 ${item.pods.length} Pod · ${fmtRelTime(item.created)}${item.queue ? ` · ${esc(item.queue)}` : ''}${item.mode ? ` · ${esc(item.mode)}` : ''}${scriptMeta}
               </div>
+              ${taskDescHtml}
+              ${progressHtml}
             </div>
             <span class="pill ${pillCls}">${item.isWs ? '工作区' : esc(item.status)}</span>
             <span class="task-num hide-sm">${item.activeGpu || item.gpuTotal} GPU</span>
@@ -746,7 +762,7 @@ function closeLogs() {
 async function fetchStatus(triggerBackend = false) {
   if (busy) return;
   busy = true;
-  $('refreshBtn').disabled = true;
+  if (triggerBackend) $('refreshBtn').disabled = true;
   try {
     if (triggerBackend) {
       await fetch('api/refresh', { method: 'POST' });
@@ -877,4 +893,4 @@ $('copyLogCmd').onclick = async () => {
 };
 
 fetchStatus(false);
-setInterval(() => fetchStatus(false), 5000);
+setInterval(() => fetchStatus(false), 2000);

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Cluster Account GPU & Job Dashboard backend (stdlib + kubectl)."""
+from __future__ import annotations
 import argparse
 import concurrent.futures
 import csv
 import datetime
+import gzip
 import json
 import os
 import pathlib
@@ -279,8 +281,31 @@ def telemetry(p, ns):
     return cards, errors
 
 
+ANSI_RE = re.compile(r'\x1b\[[0-9;]*[mGKHF]')
 PROJECTS_ROOT = pathlib.Path.home() / 'projects'
 _SCRIPT_PROJECT_CACHE: dict[str, tuple[str | None, str | None]] = {}
+_JOB_CM_CACHE: dict[str, dict] = {}
+_POD_PROGRESS_CACHE: dict[str, tuple[float, str | None]] = {}
+
+
+def _infer_project_from_path(raw: str) -> tuple[str | None, str | None]:
+    raw = (raw or '').strip()
+    if not raw:
+        return None, None
+    prefix = str(PROJECTS_ROOT) + '/'
+    if raw.startswith(prefix):
+        rel = raw[len(prefix):]
+        parts = [p for p in rel.split('/') if p]
+        if parts:
+            return parts[0], '/'.join(parts[1:]) or parts[0]
+    parts = [p for p in raw.strip('/').split('/') if p]
+    if raw.startswith('/data/') and len(parts) >= 3:
+        # /data/<user>/<project>/...
+        return parts[2], '/'.join(parts[3:]) or pathlib.Path(raw).name
+    if raw.startswith('/home/') and len(parts) >= 3:
+        # /home/<user>/<project>/...
+        return parts[2], '/'.join(parts[3:]) or pathlib.Path(raw).name
+    return None, None
 
 
 def resolve_job_project(script: str | None) -> tuple[str | None, str | None]:
@@ -292,26 +317,18 @@ def resolve_job_project(script: str | None) -> tuple[str | None, str | None]:
     if cached is not None:
         return cached
 
-    proj = None
-    short = raw
-    prefix = str(PROJECTS_ROOT) + '/'
-    if raw.startswith(prefix):
-        rel = raw[len(prefix):]
-        parts = [p for p in rel.split('/') if p]
-        if parts:
-            proj = parts[0]
-            short = '/'.join(parts[1:]) or parts[0]
-    elif not raw.startswith('/'):
+    proj, short = _infer_project_from_path(raw)
+    if proj is None and not raw.startswith('/'):
+        short = raw
         try:
             if PROJECTS_ROOT.is_dir():
                 for child in PROJECTS_ROOT.iterdir():
                     if child.is_dir() and (child / raw).exists():
                         proj = child.name
-                        short = raw
                         break
         except OSError:
             pass
-    else:
+    elif short is None:
         short = pathlib.Path(raw).name
 
     res = (proj, short)
@@ -319,7 +336,145 @@ def resolve_job_project(script: str | None) -> tuple[str | None, str | None]:
     return res
 
 
-def parse_job(j):
+def parse_script_metadata(cm_data: dict | None, annotations: dict | None = None, pod_env: dict | None = None) -> dict:
+    """Extract sbatch job name, AGY session attribution, task summary, and fallback project from ConfigMap/annotations/env."""
+    cm_data = cm_data or {}
+    annotations = annotations or {}
+    pod_env = pod_env or {}
+
+    sbatch_name = None
+    session_id = (annotations.get('agy.dev/session-id') or pod_env.get('AGY_SESSION_ID') or '').strip() or None
+    session_title = (annotations.get('agy.dev/session-title') or pod_env.get('AGY_SESSION_TITLE') or '').strip() or None
+    task_desc = (annotations.get('agy.dev/task') or pod_env.get('AGY_TASK') or '').strip() or None
+    fallback_project = None
+
+    for key in ('entrypoint.sh', 'script'):
+        body = cm_data.get(key) or ''
+        for ln in body.splitlines():
+            s = ln.strip()
+            if not sbatch_name:
+                if s.startswith('SBATCH_JOB_NAME='):
+                    sbatch_name = s.split('=', 1)[1].strip().strip('"\'') or None
+                elif s.startswith('#SBATCH') and '--job-name=' in s:
+                    sbatch_name = s.split('--job-name=', 1)[1].split()[0].strip().strip('"\'') or None
+
+    script_body = cm_data.get('script') or ''
+    banner_hint = None
+    cmd_hint = None
+    skip_prefixes = (
+        '#!/', '#SBATCH', 'set ', 'export ', 'unset ', 'mkdir ', 'cd ',
+        'if ', 'elif ', 'else', 'fi', 'for ', 'done', 'echo ', 'nvidia-smi',
+        'REPO_', 'PROJ_', 'ROOT_', 'PYTHONPATH=', 'CUDA_VISIBLE_DEVICES=',
+    )
+    for ln in script_body.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith('#'):
+            comment = s.lstrip('#').strip()
+            upper = comment.upper()
+            if upper.startswith('AGY_SESSION:'):
+                val = comment.split(':', 1)[1].strip()
+                if '|' in val:
+                    left, right = [x.strip() for x in val.split('|', 1)]
+                    session_id = session_id or (left or None)
+                    session_title = session_title or (right or None)
+                elif val:
+                    session_title = session_title or val
+            elif upper.startswith('AGY_SESSION_ID:'):
+                session_id = session_id or (comment.split(':', 1)[1].strip() or None)
+            elif upper.startswith('AGY_SESSION_TITLE:'):
+                session_title = session_title or (comment.split(':', 1)[1].strip() or None)
+            elif upper.startswith(('AGY_TASK:', 'TASK_DESC:', 'TASK:', 'DESCRIPTION:')):
+                task_desc = task_desc or (comment.split(':', 1)[1].strip() or None)
+            continue
+
+        if s.startswith('export '):
+            kv = s[7:].strip()
+            if kv.startswith('AGY_SESSION_ID='):
+                session_id = session_id or kv.split('=', 1)[1].strip().strip('"\'') or None
+            elif kv.startswith('AGY_SESSION_TITLE='):
+                session_title = session_title or kv.split('=', 1)[1].strip().strip('"\'') or None
+            elif kv.startswith('AGY_TASK='):
+                task_desc = task_desc or kv.split('=', 1)[1].strip().strip('"\'') or None
+            continue
+
+        if s.startswith('cd ') and not fallback_project:
+            cd_path = s[3:].strip().split('&&')[0].strip().strip('"\'')
+            proj, _ = _infer_project_from_path(cd_path)
+            fallback_project = proj or fallback_project
+            continue
+
+        if s.startswith('echo ') and not banner_hint:
+            msg = s[5:].strip().strip('"\'')
+            cleaned = msg.strip('= -').strip()
+            if cleaned and '$' not in cleaned and len(cleaned) >= 4:
+                banner_hint = cleaned[:140]
+            continue
+
+        if not cmd_hint and not s.startswith(skip_prefixes):
+            cmd_hint = s[:140]
+            if not fallback_project:
+                for tok in s.split():
+                    if tok.startswith(('/data/', '/home/')):
+                        proj, _ = _infer_project_from_path(tok)
+                        if proj:
+                            fallback_project = proj
+                            break
+
+    if not task_desc:
+        task_desc = banner_hint or cmd_hint
+
+    return {
+        'sbatch_name': sbatch_name,
+        'session_id': session_id,
+        'session_title': session_title,
+        'task_desc': task_desc,
+        'fallback_project': fallback_project,
+    }
+
+
+def summarize_pod_log(raw_log: str) -> str | None:
+    """Return the latest meaningful single-line progress string from pod logs."""
+    noise = (
+        'Defaulted container',
+        'UserWarning:',
+        'warnings.warn(',
+        'use_cache=True',
+        'composite_controller_factory.py',
+    )
+    lines = []
+    for ln in (raw_log or '').splitlines():
+        clean = ANSI_RE.sub('', ln).strip()
+        if not clean or any(n in clean for n in noise):
+            continue
+        lines.append(clean)
+    if not lines:
+        return None
+    last = lines[-1]
+    return last[:137] + '...' if len(last) > 140 else last
+
+
+def fetch_pod_progress(pod_name: str, ns: str, now: float | None = None) -> str | None:
+    """Fetch throttled (10s) latest progress line for a running pod."""
+    now = time.time() if now is None else now
+    cached = _POD_PROGRESS_CACHE.get(pod_name)
+    if cached is not None and now - cached[0] < 10.0:
+        return cached[1]
+    try:
+        raw = run(['kubectl', 'logs', '-n', ns, pod_name, '--tail=12', '--request-timeout=5s'], timeout=8)
+        summary = summarize_pod_log(raw)
+    except Exception:
+        summary = cached[1] if cached is not None else None
+    _POD_PROGRESS_CACHE[pod_name] = (now, summary)
+    if len(_POD_PROGRESS_CACHE) > 300:
+        cutoff = now - 600.0
+        for k in [k for k, (ts, _) in _POD_PROGRESS_CACHE.items() if ts < cutoff]:
+            _POD_PROGRESS_CACHE.pop(k, None)
+    return summary
+
+
+def parse_job(j, cm_data=None, pod_env=None):
     meta = j.get('metadata', {}) or {}
     spec = j.get('spec', {}) or {}
     s = j.get('status', {}) or {}
@@ -345,6 +500,9 @@ def parse_job(j):
 
     script_raw = annotations.get('kjobctl.x-k8s.io/script') or ''
     project, script_short = resolve_job_project(script_raw)
+    extra = parse_script_metadata(cm_data, annotations=annotations, pod_env=pod_env)
+    if not project and extra.get('fallback_project'):
+        project = extra['fallback_project']
 
     return {
         'name': meta.get('name', ''),
@@ -352,6 +510,11 @@ def parse_job(j):
         'project': project,
         'script': script_short,
         'script_raw': script_raw or None,
+        'sbatch_name': extra.get('sbatch_name'),
+        'session_id': extra.get('session_id'),
+        'session_title': extra.get('session_title'),
+        'task_desc': extra.get('task_desc'),
+        'progress': None,
         'created': meta.get('creationTimestamp'),
         'started': s.get('startTime'),
         'completed': s.get('completionTime'),
@@ -594,8 +757,46 @@ def collect_once(ns, poll_mode='active', poll_interval=15):
         rows = [pod_row(p) for p in pods]
         errors = []
 
+        pod_env_by_job: dict[str, dict] = {}
+        for p in pods:
+            owners = (p.get('metadata', {}) or {}).get('ownerReferences', []) or []
+            jname = next((o.get('name') for o in owners if o.get('kind') == 'Job'), None)
+            if not jname:
+                continue
+            env_map = pod_env_by_job.setdefault(jname, {})
+            for c in (p.get('spec', {}) or {}).get('containers', []) or []:
+                for e in c.get('env', []) or []:
+                    k = e.get('name')
+                    v = e.get('value')
+                    if k in ('AGY_SESSION_ID', 'AGY_SESSION_TITLE', 'AGY_TASK') and v:
+                        env_map.setdefault(k, v)
+
         try:
-            jobs = [parse_job(j) for j in get_resource('jobs', ns)]
+            raw_jobs = get_resource('jobs', ns)
+            uncached_names = [
+                (j.get('metadata', {}) or {}).get('name', '')
+                for j in raw_jobs
+                if (j.get('metadata', {}) or {}).get('name', '') not in _JOB_CM_CACHE
+            ]
+            if uncached_names:
+                try:
+                    for cm in get_resource('configmaps', ns):
+                        cm_name = (cm.get('metadata', {}) or {}).get('name', '')
+                        if cm_name:
+                            _JOB_CM_CACHE[cm_name] = cm.get('data') or {}
+                    if len(_JOB_CM_CACHE) > 500:
+                        for k in list(_JOB_CM_CACHE)[:len(_JOB_CM_CACHE) - 400]:
+                            _JOB_CM_CACHE.pop(k, None)
+                except Exception:
+                    pass
+            jobs = [
+                parse_job(
+                    j,
+                    cm_data=_JOB_CM_CACHE.get((j.get('metadata', {}) or {}).get('name', '')),
+                    pod_env=pod_env_by_job.get((j.get('metadata', {}) or {}).get('name', '')),
+                )
+                for j in raw_jobs
+            ]
         except Exception as e:
             jobs = []
             errors.append('Job 查询失败：' + str(e))
@@ -605,6 +806,10 @@ def collect_once(ns, poll_mode='active', poll_interval=15):
             jm = job_meta_by_name.get(r.get('job') or '')
             r['project'] = jm.get('project') if jm else None
             r['script'] = jm.get('script') if jm else None
+            r['sbatch_name'] = jm.get('sbatch_name') if jm else None
+            r['session_id'] = jm.get('session_id') if jm else None
+            r['session_title'] = jm.get('session_title') if jm else None
+            r['task_desc'] = jm.get('task_desc') if jm else None
 
         try:
             queues = [parse_queue(q) for q in get_resource('localqueues', ns)]
@@ -613,12 +818,22 @@ def collect_once(ns, poll_mode='active', poll_interval=15):
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
             tasks = [
-                (r, pool.submit(telemetry, p, ns))
+                (
+                    r,
+                    pool.submit(telemetry, p, ns),
+                    pool.submit(fetch_pod_progress, r['name'], ns, started) if r.get('job') else None,
+                )
                 for p, r in zip(pods, rows)
                 if r['phase'] == 'Running' and r['gpu']
             ]
-            for r, fut in tasks:
+            for r, fut, prog_fut in tasks:
                 r['cards'], r['errors'] = fut.result()
+                if prog_fut is not None:
+                    prog = prog_fut.result()
+                    r['progress'] = prog
+                    jm = job_meta_by_name.get(r.get('job') or '')
+                    if jm is not None and prog and not jm.get('progress'):
+                        jm['progress'] = prog
 
         now = time.time()
         update_idle_tracking(rows, now)
@@ -712,7 +927,7 @@ def collect_once(ns, poll_mode='active', poll_interval=15):
                 'pods': rows,
                 'jobs': jobs,
                 'timeline': timeline.copy(),
-                'samples': history.copy(),
+                'samples': [],
                 'usage_summary': usage_summary,
             }
     except Exception as e:
@@ -818,8 +1033,14 @@ class Handler(BaseHTTPRequestHandler):
         return 'deny', ''
 
     def _send(self, code, body, mime):
+        use_gzip = len(body) > 1024 and 'gzip' in (self.headers.get('Accept-Encoding') or '')
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=5)
         self.send_response(code)
         self.send_header('Content-Type', mime)
+        if use_gzip:
+            self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Vary', 'Accept-Encoding')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
@@ -929,7 +1150,7 @@ if __name__ == '__main__':
     ap.add_argument('--db-path', default=os.environ.get('CLUSTER_DASHBOARD_DB', str(ROOT / 'var' / 'history.db')), help='SQLite history DB path')
     args = ap.parse_args()
 
-    poll_config['active_interval'] = max(5, args.interval)
+    poll_config['active_interval'] = max(2, args.interval)
     poll_config['idle_interval'] = max(poll_config['active_interval'], args.idle_interval)
     poll_config['idle_after'] = max(30, args.idle_after)
 
